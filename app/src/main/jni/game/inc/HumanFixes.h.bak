@@ -1,0 +1,345 @@
+// =====================================================================
+// HumanFixes.h — إصلاحات النمط البشري الكاملة
+// =====================================================================
+// يضيف هذا الملف إلى AutoPlay:
+//   1. إيماءة الإسبن الحقيقية (6 مراحل، 3 مؤشرات لمس)
+//   2. حصة الإسبن البشرية (4 إيماءات/رف)
+// سحب القوة وإطلاق التسديدة تديرهما آلة الحالات داخل AutoPlay.impl.h.
+//
+// الاستخدام:
+//   1. ضع هذا الملف بجانب AutoPlay.impl.h
+//   2. أضف #include "HumanFixes.h" في نهاية AutoPlay.impl.h
+//   3. استدعِ الدوال من AutoPlay.impl.h حسب التعليمات في نهاية الملف
+// =====================================================================
+
+#pragma once
+
+#include "AutoPlay.h"
+#include "Prediction.h"
+#include "game/GameManager.h"
+
+// =====================================================================
+// الجزء 1: إيماءة الإسبن الحقيقية (6 مراحل، 3 مؤشرات)
+// =====================================================================
+// الدلالة:
+//   تنفّذ press-drag-release حقيقي على ودجت الإسبن:
+//     المرحلة 0→1: فتح الودجت (Begin على 6)
+//     المرحلة 1→2: تحرير الزر (End على 6) + انتظار 0.12s
+//     المرحلة 2→3: بدء السحب (Begin على 7) + انتظار 0.35s
+//     المرحلة 3→4: السحب الفعلي (Move على 7) + End
+//     المرحلة 4→5: إغلاق الودجت (Begin على 8) + انتظار 0.10s
+//     المرحلة 5→6: تحرير زر الإغلاق (End على 8) + انتظار 0.12s
+// =====================================================================
+namespace AutoSpinGesture {
+
+    // --- المؤشرات (منفصلة عن مؤشر التصويب 5) ---
+    constexpr int TOUCH_OPEN  = 6;   // لمسة فتح الودجت
+    constexpr int TOUCH_DRAG  = 7;   // لمسة سحب المؤشر
+    constexpr int TOUCH_CLOSE = 8;   // لمسة إغلاق الودجت
+
+    // --- إحداثيات ودجت الإسبن (نسبية لمساحة العرض) ---
+    // موضع نسبي مع حواف آمنة، بدل إحداثيات بكسل ثابتة مرتبطة بجهاز واحد.
+    constexpr float WIDGET_X_PERCENT = 0.928f;  // 92.8% من عرض الشاشة
+    constexpr float WIDGET_Y_PERCENT = 0.060f;  // 6.0% من ارتفاع الشاشة
+    constexpr float WIDGET_RADIUS_MIN = 12.0f;
+    constexpr float WIDGET_RADIUS_MAX = 30.0f;
+
+    // --- توقيت المراحل (ثواني) ---
+    constexpr double T_OPEN_DELAY    = 0.12;  // انتظار بعد فتح الزر
+    constexpr double T_WIDGET_DELAY  = 0.35;  // انتظار ظهور الودجت
+    constexpr double T_DRAG_TIME     = 0.18;  // مدة السحب الفعلي
+    constexpr double T_CLOSE_DELAY   = 0.10;  // انتظار قبل الإغلاق
+    constexpr double T_RELEASE_DELAY = 0.12;  // انتظار بعد الإغلاق
+    constexpr double T_FINAL_DELAY   = 0.10;  // تأخير نهائي
+
+    // --- عتبة اعتبار الإسبن مركزياً ---
+    constexpr double CENTER_THRESHOLD = 0.0001;
+
+    // --- آلة الحالة ---
+    static int    g_phase = 0;
+    static double g_phaseTime = 0.0;
+    static ImVec2 g_start;
+    static ImVec2 g_target;
+    static ImVec2 g_current;
+    static int g_screenWidth = 0;
+    static int g_screenHeight = 0;
+
+    inline float WidgetRadius() {
+        const float widthRadius = (float)Width * 0.014f;
+        const float heightRadius = (float)Height * 0.032f;
+        return std::clamp(std::min(widthRadius, heightRadius),
+                          WIDGET_RADIUS_MIN, WIDGET_RADIUS_MAX);
+    }
+
+    inline ImVec2 WidgetCenter() {
+        const float radius = WidgetRadius();
+        const float insetX = std::max(4.0f, radius * 1.5f);
+        const float insetY = std::max(4.0f, radius * 1.5f);
+        return ImVec2(std::clamp((float)Width * WIDGET_X_PERCENT, insetX,
+                                 std::max(insetX, (float)Width - insetX)),
+                      std::clamp((float)Height * WIDGET_Y_PERCENT, insetY,
+                                 std::max(insetY, (float)Height - insetY)));
+    }
+
+    // -----------------------------------------------------------------
+    // Reset — إعادة تعيين آلة الحالة
+    // -----------------------------------------------------------------
+    // الدلالة:
+    //   ترفع أي لمسة معلقة (6، 7، أو 8) حسب المرحلة الحالية.
+    //   تُستدعى عند الإلغاء أو بداية سلسلة جديدة.
+    // -----------------------------------------------------------------
+    inline void Reset() {
+        if (g_phase == 1) {
+            NativeTouchesEnd(TOUCH_OPEN, g_start.x, g_start.y);
+        }
+        if (g_phase == 3) {
+            NativeTouchesEnd(TOUCH_DRAG, g_current.x, g_current.y);
+        }
+        if (g_phase == 5) {
+            NativeTouchesEnd(TOUCH_CLOSE, g_start.x, g_start.y);
+        }
+        g_phase = 0;
+        g_phaseTime = 0.0;
+    }
+
+    // -----------------------------------------------------------------
+    // Prepare — تنفيذ الإيماءة الكاملة
+    // -----------------------------------------------------------------
+    // القيمة المُرجَعة:
+    //   true  = الإيماءة اكتملت (أو لا حاجة لها)
+    //   false = الإيماءة جارية (استدعِ في الفريم التالي)
+    // -----------------------------------------------------------------
+    inline bool Prepare() {
+        // حراسة: لا إسبن مُحقَن
+        if (!AutoPlay::forcedShotSpinActive) return true;
+
+        // Rebase an in-flight gesture if Android changes the rendering surface
+        // (rotation, split-screen, or a resized window) so stale pixel positions
+        // are never sent to the game's touch handler.
+        if (g_phase > 0 && (g_screenWidth != Width || g_screenHeight != Height)) {
+            Reset();
+            g_screenWidth = Width;
+            g_screenHeight = Height;
+            return false;
+        }
+
+        const double sx = AutoPlay::forcedShotSpin.x;
+        const double sy = AutoPlay::forcedShotSpin.y;
+
+        // إسبن مركزي = لا حاجة لإيماءة
+        if (sx * sx + sy * sy < CENTER_THRESHOLD) {
+            Reset();
+            return true;
+        }
+
+        // --- حساب إحداثيات الودجت من مساحة العرض الحالية ---
+        const ImVec2 center = WidgetCenter();
+        const float radius = WidgetRadius();
+        const float cx = center.x;
+        const float cy = center.y;
+
+        // --- المرحلة 0 → 1: فتح الودجت ---
+        if (g_phase == 0) {
+            g_start = ImVec2(cx, cy);
+            g_target = ImVec2(
+                cx + (float)std::clamp(sx, -1.0, 1.0) * radius,
+                cy + (float)std::clamp(sy, -1.0, 1.0) * radius);
+            g_target.x = std::clamp(g_target.x, 2.0f, std::max(2.0f, (float)Width - 2.0f));
+            g_target.y = std::clamp(g_target.y, 2.0f, std::max(2.0f, (float)Height - 2.0f));
+            g_current = g_start;
+            g_screenWidth = Width;
+            g_screenHeight = Height;
+
+            NativeTouchesBegin(TOUCH_OPEN, g_start.x, g_start.y);
+            g_phaseTime = AutoPlay::nowSec();
+            g_phase = 1;
+            return false;
+        }
+
+        // --- المرحلة 1 → 2: تحرير الزر ---
+        // السبب: الزر ليس هدف سحب، لازم تحريره أولاً
+        if (g_phase == 1) {
+            if (AutoPlay::nowSec() - g_phaseTime < T_OPEN_DELAY) return false;
+            NativeTouchesEnd(TOUCH_OPEN, g_start.x, g_start.y);
+            g_phaseTime = AutoPlay::nowSec();
+            g_phase = 2;
+            return false;
+        }
+
+        // --- المرحلة 2 → 3: بدء السحب بمؤشر جديد ---
+        // السبب: بعض النسخ تحتفظ بمؤشر الزر الأول
+        if (g_phase == 2) {
+            if (AutoPlay::nowSec() - g_phaseTime < T_WIDGET_DELAY) return false;
+            NativeTouchesBegin(TOUCH_DRAG, g_start.x, g_start.y);
+            NativeTouchesMove(TOUCH_DRAG, g_start.x, g_start.y);
+            g_phaseTime = AutoPlay::nowSec();
+            g_phase = 3;
+            return false;
+        }
+
+        // --- المرحلة 3 → 4: السحب الفعلي (smoothstep) ---
+        if (g_phase == 3) {
+            double t = std::clamp(
+                (AutoPlay::nowSec() - g_phaseTime) / T_DRAG_TIME, 0.0, 1.0);
+            double e = t * t * (3.0 - 2.0 * t);  // smoothstep
+
+            ImVec2 p(
+                g_start.x + (g_target.x - g_start.x) * (float)e,
+                g_start.y + (g_target.y - g_start.y) * (float)e);
+
+            g_current = p;
+            NativeTouchesMove(TOUCH_DRAG, p.x, p.y);
+
+            if (t < 1.0) return false;
+
+            g_current = g_target;
+            NativeTouchesEnd(TOUCH_DRAG, g_target.x, g_target.y);
+            g_phase = 4;
+            g_phaseTime = AutoPlay::nowSec();
+            return false;
+        }
+
+        // --- المرحلة 4 → 5: إغلاق الودجت ---
+        if (g_phase == 4) {
+            if (AutoPlay::nowSec() - g_phaseTime < T_CLOSE_DELAY) return false;
+            NativeTouchesBegin(TOUCH_CLOSE, g_start.x, g_start.y);
+            g_phaseTime = AutoPlay::nowSec();
+            g_phase = 5;
+            return false;
+        }
+
+        // --- المرحلة 5 → 6: تحرير زر الإغلاق ---
+        if (g_phase == 5) {
+            if (AutoPlay::nowSec() - g_phaseTime < T_RELEASE_DELAY) return false;
+            NativeTouchesEnd(TOUCH_CLOSE, g_start.x, g_start.y);
+            g_phaseTime = AutoPlay::nowSec();
+            g_phase = 6;
+            return false;
+        }
+
+        // --- المرحلة 6: تأخير نهائي ---
+        if (AutoPlay::nowSec() - g_phaseTime < T_FINAL_DELAY) return false;
+
+        LOGI("[HumanSpin] gesture complete (%.2f,%.2f)", sx, sy);
+        return true;
+    }
+
+} // namespace AutoSpinGesture
+
+// =====================================================================
+// الجزء 2: حصة الإسبن البشرية (4 إيماءات/رف)
+// =====================================================================
+// الدلالة:
+//   محاكاة سلوك اللاعب البشري: لا يحرّك الإسبن كل ضربة،
+//   بل يفعلها من وقت لآخر (4 مرات/رف).
+//
+//   مهم: لا تستبدل إسبن HumanScan المُحاكى!
+// =====================================================================
+namespace AutoSpinQuota {
+
+    static int g_gesturesLeft = 0;         // كم إيماءة باقية
+    static int g_lastRackBallCount = -1;   // لرصد بداية رف جديد
+    static int g_pattern = 0;              // أي إسبن من الأربعة
+
+    // الإسبنات الأربعة المتنوعة (تحاكي لاعباً يجرّب)
+    static const Vec2d RACK_SPINS[4] = {
+        Vec2d(0.00, -0.35),  // 1. سحب مُتحكَّم
+        Vec2d(0.35,  0.00),  // 2. يمين
+        Vec2d(-0.35, 0.00),  // 3. يسار
+        Vec2d(0.00,  0.35)   // 4. متابعة مُتحكَّمة
+    };
+
+    // -----------------------------------------------------------------
+    // UpdateQuota — رصد بداية رف جديد وإعادة الحصة
+    // -----------------------------------------------------------------
+    inline void UpdateQuota(Prediction* gPrediction) {
+        if (!gPrediction) return;
+
+        // عدّ الكرات على الطاولة
+        int rackBalls = 0;
+        for (int i = 1; i < gPrediction->guiData.ballsCount; ++i) {
+            if (gPrediction->guiData.balls[i].onTable) ++rackBalls;
+        }
+
+        // رصد بداية رف جديد (13+ كرة = رف كامل)
+        if (rackBalls >= 13 && g_lastRackBallCount < 13) {
+            g_gesturesLeft = 4;
+            g_pattern = 0;
+            LOGI("[HumanSpin] new rack: quota=4");
+        }
+        g_lastRackBallCount = rackBalls;
+    }
+
+    // -----------------------------------------------------------------
+    // Apply — تطبيق إسبن من الحصة (إن وُجدت وقيمة)
+    // -----------------------------------------------------------------
+    // القاعدة الحاسمة: !AutoPlay::forcedShotSpinActive
+    //   لا تستبدل إسبن HumanScan المُحاكى!
+    // -----------------------------------------------------------------
+    inline void Apply() {
+        if (g_gesturesLeft > 0 && !AutoPlay::forcedShotSpinActive) {
+            AutoPlay::forcedShotSpin = RACK_SPINS[g_pattern % 4];
+            AutoPlay::forcedShotSpinActive = true;
+            --g_gesturesLeft;
+            ++g_pattern;
+            LOGI("[HumanSpin] gesture %d/4 spin=(%.2f,%.2f)",
+                 4 - g_gesturesLeft,
+                 AutoPlay::forcedShotSpin.x,
+                 AutoPlay::forcedShotSpin.y);
+        }
+    }
+
+} // namespace AutoSpinQuota
+
+// =====================================================================
+// الجزء 3: الواجهة المُوحَّدة
+// =====================================================================
+namespace HumanFixes {
+
+    // -----------------------------------------------------------------
+    // PreThinking — يُستدعى في HUM_THINKING قبل الحالة العادية
+    // -----------------------------------------------------------------
+    // الدلالة:
+    //   - ينفذ إيماءة الإسبن الحقيقية (6 مراحل)
+    //   - يجب استدعاؤه قبل بدء التصويب (حتى لا ينحرف الخط)
+    //
+    // القيمة المُرجَعة:
+    //   true  = الإيماءة جارية (AutoPlay يجب أن يتوقف)
+    //   false = لا شيء
+    // -----------------------------------------------------------------
+    inline bool PreThinking() {
+        if (AutoPlay::playStyle != AutoPlay::STYLE_HUMAN) return false;
+        if (AutoPlay::humanState != AutoPlay::HUM_THINKING) return false;
+        if (!AutoPlay::humanShouldAutoFire) return false;
+
+        // تنفيذ الإيماءة
+        if (!AutoSpinGesture::Prepare()) {
+            return true;  // الإيماءة جارية
+        }
+        return false;
+    }
+
+    // -----------------------------------------------------------------
+    // PreShoot — يُستدعى في بداية AutoPlay::Shoot()
+    // -----------------------------------------------------------------
+    // الدلالة:
+    //   - يدير حصة الإسبن (4 إيماءات/رف)
+    //   - يطبق إسبن من الحصة إن وُجد
+    // -----------------------------------------------------------------
+    inline void PreShoot(Prediction* gPrediction) {
+        AutoSpinQuota::UpdateQuota(gPrediction);
+        AutoSpinQuota::Apply();
+    }
+
+    // -----------------------------------------------------------------
+    // OnReset — يُستدعى عند ResetTurn أو ClearState
+    // -----------------------------------------------------------------
+    inline void OnReset() {
+        AutoSpinGesture::Reset();
+    }
+
+} // namespace HumanFixes
+
+// سحب القوة لا يحتاج إلى مُعالج مبكر؛ استدعاء يُرجع من AutoPlay::Update()
+// قبل powerSlider.Update() يمنع حركة السحب. استخدم فقط PreThinking وPreShoot
+// وOnReset، واترك انتقال HUM_STABILIZING/HUM_PULLING لآلة الحالات الرئيسية.
